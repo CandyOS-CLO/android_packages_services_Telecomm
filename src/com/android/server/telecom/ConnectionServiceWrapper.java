@@ -34,6 +34,7 @@ import android.os.Bundle;
 import android.os.CancellationSignal;
 import android.os.IBinder;
 import android.os.ParcelFileDescriptor;
+import android.os.Process;
 import android.os.RemoteException;
 import android.os.ResultReceiver;
 import android.os.UserHandle;
@@ -70,6 +71,7 @@ import com.android.internal.telecom.IVideoProvider;
 import com.android.internal.telecom.RemoteServiceCallback;
 import com.android.internal.util.Preconditions;
 import com.android.server.telecom.flags.FeatureFlags;
+import com.android.server.telecom.metrics.CallSessionMetrics;
 import com.android.server.telecom.util.TelecomBundleUtils;
 
 import java.util.ArrayList;
@@ -544,7 +546,13 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                     logIncoming("setConnectionProperties %s %d", callId, connectionProperties);
                     Call call = mCallIdMapper.getCall(callId);
                     if (call != null) {
-                        call.setConnectionProperties(connectionProperties);
+                        int properties = connectionProperties;
+                        // For self-managed connections, we should not set the
+                        // PROPERTY_IS_TETHERED_CALL property.
+                        if (call.isSelfManaged()) {
+                            properties &= ~Connection.PROPERTY_IS_TETHERED_CALL;
+                        }
+                        call.setConnectionProperties(properties);
                     }
                 }
             } catch (Throwable t) {
@@ -625,7 +633,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
             Log.startSession(sessionInfo, LogUtils.Sessions.CSW_ADD_CONFERENCE_CALL,
                     mPackageAbbreviation);
 
+            int callingUid = Binder.getCallingUid();
             UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.INTERACT_ACROSS_USERS)
+                    == PackageManager.PERMISSION_GRANTED;
+
             // Check status hints image for cross user access
             if (parcelableConference.getStatusHints() != null) {
                 Icon icon = parcelableConference.getStatusHints().getIcon();
@@ -710,6 +723,15 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         // and the originating ConnectionService has already added it.  Instead of
                         // making a new Telecom call, we will simply add it to the ID mapper here,
                         // and replace the ConnectionService on the call.
+
+                        PhoneAccountHandle handleToCheck = verifyCallerEligibleToManageConference(
+                                alreadyAddedConnection, callingUid);
+                        if (!isCallerEligibleToManagePhoneAccount(handleToCheck, callingUserHandle,
+                                callingUid, hasCrossUserAccess)) {
+                            Log.w(this, "addConferenceCall: caller not eligible.");
+                            return;
+                        }
+
                         mCallIdMapper.addCall(alreadyAddedConnection, callId);
                         alreadyAddedConnection.replaceConnectionService(
                                 ConnectionServiceWrapper.this);
@@ -749,6 +771,9 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 conferenceCall.getInCallToCsRttPipeForCs(),
                                 conferenceCall.getCsToInCallRttPipeForCs());
                     }
+
+                    syncTelemetryIdWithExtras(conferenceCall,
+                            conferenceCall != null ? conferenceCall.getExtras() : null);
                 }
             } catch (Throwable t) {
                 Log.e(ConnectionServiceWrapper.this, t, "");
@@ -767,7 +792,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
 
             Log.i(this, "addConferenceCallFromConnection: callId = " + callId);
 
+            int callingUid = Binder.getCallingUid();
             UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.INTERACT_ACROSS_USERS)
+                    == PackageManager.PERMISSION_GRANTED;
+
             // Check status hints image for cross user access
             if (parcelableConference.getStatusHints() != null) {
                 Icon icon = parcelableConference.getStatusHints().getIcon();
@@ -807,6 +837,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 + "in telecom. Call ID = " + callId);
                         return;
                     }
+
                     logIncoming("addConferenceCallFromConnection %s %s [%s]", callId,
                             parcelableConference, parcelableConference.getConnectionIds());
 
@@ -826,6 +857,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         return;
                     }
 
+                    PhoneAccountHandle phAcc = parcelableConference.getPhoneAccount();
+                    if (!isCallerEligibleToManagePhoneAccount(phAcc, callingUserHandle,
+                            callingUid, hasCrossUserAccess)) {
+                        Log.w(this, "addConferenceCallFromConnection: caller not eligible.");
+                        return;
+                    }
                     Bundle connectionExtras = parcelableConference.getExtras();
 
                     String connectIdToCheck = null;
@@ -849,6 +886,15 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         // and the originating ConnectionService has already added it.  Instead of
                         // making a new Telecom call, we will simply add it to the ID mapper here,
                         // and replace the ConnectionService on the call.
+
+                        PhoneAccountHandle handleToCheck = verifyCallerEligibleToManageConference(
+                                alreadyAddedConnection, callingUid);
+                        if (!isCallerEligibleToManagePhoneAccount(handleToCheck, callingUserHandle,
+                                callingUid, hasCrossUserAccess)) {
+                            Log.w(this, "addConferenceCallFromConnection: caller not eligible.");
+                            return;
+                        }
+
                         mCallIdMapper.addCall(alreadyAddedConnection, callId);
                         alreadyAddedConnection.replaceConnectionService(
                                 ConnectionServiceWrapper.this);
@@ -875,7 +921,12 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 parcelableConference.getDisconnectCause());
                         existingTelecomCall.setRingbackRequested(
                                 parcelableConference.isRingbackRequested());
+                        existingTelecomCall.putConnectionServiceExtras(
+                                parcelableConference.getExtras());
                     }
+
+                    syncTelemetryIdWithExtras(existingTelecomCall,
+                            existingTelecomCall != null ? existingTelecomCall.getExtras() : null);
                 }
             } catch (Throwable t) {
                 Log.e(ConnectionServiceWrapper.this, t, "");
@@ -938,20 +989,25 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         public void queryRemoteConnectionServices(RemoteServiceCallback callback,
                 String callingPackage, Session.Info sessionInfo) {
             final UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            final int callingUid = Binder.getCallingUid();
             Log.startSession(sessionInfo, "CSW.qRCS", mPackageAbbreviation);
-            long token = Binder.clearCallingIdentity();
             try {
-                synchronized (mLock) {
-                    logIncoming("queryRemoteConnectionServices callingPackage=" + callingPackage);
-                    ConnectionServiceWrapper.this
-                            .queryRemoteConnectionServices(callingUserHandle, callingPackage,
-                                    callback);
+                mAppOpsManager.checkPackage(callingUid, callingPackage);
+                long token = Binder.clearCallingIdentity();
+                try {
+                    synchronized (mLock) {
+                        logIncoming("queryRemoteConnectionServices callingPackage="
+                                + callingPackage);
+                        ConnectionServiceWrapper.this.queryRemoteConnectionServices(
+                                callingUserHandle, callingPackage, callback);
+                    }
+                } finally {
+                    Binder.restoreCallingIdentity(token);
                 }
             } catch (Throwable t) {
                 Log.e(ConnectionServiceWrapper.this, t, "");
                 throw t;
             } finally {
-                Binder.restoreCallingIdentity(token);
                 Log.endSession();
             }
         }
@@ -1194,52 +1250,26 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         public void addExistingConnection(String callId, ParcelableConnection connection,
                 Session.Info sessionInfo) {
             Log.startSession(sessionInfo, "CSW.aEC", mPackageAbbreviation);
-            UserHandle userHandle = Binder.getCallingUserHandle();
-            // Check that the Calling Package matches PhoneAccountHandle's Component Package
-            PhoneAccountHandle callingPhoneAccountHandle = connection.getPhoneAccount();
-            if (callingPhoneAccountHandle != null) {
-                mAppOpsManager.checkPackage(Binder.getCallingUid(),
-                        callingPhoneAccountHandle.getComponentName().getPackageName());
-            }
 
+            int callingUid = Binder.getCallingUid();
+            UserHandle userHandle = Binder.getCallingUserHandle();
             boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
                     android.Manifest.permission.INTERACT_ACROSS_USERS)
                     == PackageManager.PERMISSION_GRANTED;
+
+            // Check that the Calling Package matches PhoneAccountHandle's Component Package
+            PhoneAccountHandle callingPhoneAccountHandle = connection.getPhoneAccount();
+            if (callingPhoneAccountHandle != null
+                    && callingPhoneAccountHandle.getComponentName() != null) {
+                mAppOpsManager.checkPackage(callingUid,
+                        callingPhoneAccountHandle.getComponentName().getPackageName());
+            }
+
             long token = Binder.clearCallingIdentity();
             try {
                 synchronized (mLock) {
-                    // Make sure that the PhoneAccount associated with the incoming
-                    // ParcelableConnection is in fact registered to Telecom and is being called
-                    // from the correct user.
-                    List<PhoneAccountHandle> accountHandles =
-                    // Include CAPABILITY_EMERGENCY_CALLS_ONLY in this list in case we are adding
-                    // an emergency call.
-                            mPhoneAccountRegistrar.getCallCapablePhoneAccounts(null /*uriScheme*/,
-                            false /*includeDisabledAccounts*/, userHandle, 0 /*capabilities*/,
-                            0 /*excludedCapabilities*/, hasCrossUserAccess);
-                    PhoneAccountHandle phoneAccountHandle = null;
-                    for (PhoneAccountHandle accountHandle : accountHandles) {
-                        if(accountHandle.equals(callingPhoneAccountHandle)) {
-                            phoneAccountHandle = accountHandle;
-                        }
-                    }
-                    // Allow the Sim call manager account as well, even if its disabled.
-                    if (phoneAccountHandle == null && callingPhoneAccountHandle != null) {
-                        // Search all SIM PhoneAccounts to see if there is a SIM call manager
-                        // associated with any of them and verify that the calling handle matches.
-                        for (PhoneAccountHandle handle :
-                                mPhoneAccountRegistrar.getSimPhoneAccounts(userHandle)) {
-                            int subId = mPhoneAccountRegistrar.getSubscriptionIdForPhoneAccount(
-                                    handle);
-                            PhoneAccountHandle connectionMgrHandle =
-                                    mPhoneAccountRegistrar.getSimCallManager(subId, userHandle);
-                            if (callingPhoneAccountHandle.equals(connectionMgrHandle)) {
-                                phoneAccountHandle = connectionMgrHandle;
-                                break;
-                            }
-                        }
-                    }
-                    if (phoneAccountHandle != null) {
+                    if (isCallerEligibleToManagePhoneAccount(callingPhoneAccountHandle,
+                            userHandle, callingUid, hasCrossUserAccess)) {
                         logIncoming("addExistingConnection %s %s", callId, connection);
 
                         Bundle connectionExtras = connection.getExtras();
@@ -1302,6 +1332,14 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
 
                         if (alreadyAddedConnection != null
                                 && mCallIdMapper.getCall(callId) == null) {
+                            PhoneAccountHandle handleToCheck =
+                                    verifyCallerEligibleToManageConference(alreadyAddedConnection,
+                                            callingUid);
+                            if (!isCallerEligibleToManagePhoneAccount(handleToCheck, userHandle,
+                                    callingUid, hasCrossUserAccess)) {
+                                Log.w(this, "addExistingConnection: caller not eligible.");
+                                return;
+                            }
                             if (!Objects.equals(connection.getHandle(),
                                     alreadyAddedConnection.getHandle())) {
                                 alreadyAddedConnection.setHandle(connection.getHandle());
@@ -1337,6 +1375,8 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 .createCallForExistingConnection(callId, connection);
                         mCallIdMapper.addCall(existingCall, callId);
                         existingCall.setConnectionService(ConnectionServiceWrapper.this);
+                        syncTelemetryIdWithExtras(existingCall,
+                                existingCall != null ? existingCall.getExtras() : null);
                     } else {
                         Log.e(this, new RemoteException("The PhoneAccount being used is not " +
                                 "currently registered with Telecom."), "Unable to " +
@@ -1431,11 +1471,23 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         @Override
         public void onPhoneAccountChanged(String callId, PhoneAccountHandle pHandle,
                 Session.Info sessionInfo) throws RemoteException {
+            int callingUid = Binder.getCallingUid();
+            UserHandle callingUserHandle = Binder.getCallingUserHandle();
+            boolean hasCrossUserAccess = mContext.checkCallingOrSelfPermission(
+                    android.Manifest.permission.INTERACT_ACROSS_USERS)
+                    == PackageManager.PERMISSION_GRANTED;
             // Check that the Calling Package matches PhoneAccountHandle's Component Package
-            if (pHandle != null) {
-                mAppOpsManager.checkPackage(Binder.getCallingUid(),
+            if (pHandle != null && pHandle.getComponentName() != null) {
+                mAppOpsManager.checkPackage(callingUid,
                         pHandle.getComponentName().getPackageName());
             }
+
+            if (!isCallerEligibleToManagePhoneAccount(pHandle, callingUserHandle,
+                    callingUid, hasCrossUserAccess)) {
+                Log.w(this, "onPhoneAccountChanged: caller not eligible.");
+                return;
+            }
+
             Log.startSession(sessionInfo, "CSW.oPAC", mPackageAbbreviation);
             long token = Binder.clearCallingIdentity();
             try {
@@ -1831,9 +1883,18 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
      */
     public void createConference(final Call call, final CreateConnectionResponse response) {
         Log.d(this, "createConference(%s) via %s.", call, getComponentName());
+        if (call != null && call.getCallSessionMetrics() != null) {
+            call.getCallSessionMetrics().setLastAppConnectionEvent(
+                    CallSessionMetrics.APP_CONNECTION_EVENT_BIND_CONNECTION_SERVICE);
+        }
         BindCallback callback = new BindCallback() {
             @Override
             public void onSuccess() {
+                if (call != null && call.getCallSessionMetrics() != null) {
+                    call.getCallSessionMetrics().setLastAppConnectionEvent(
+                            CallSessionMetrics
+                                    .APP_CONNECTION_EVENT_NOTIFY_CONNECTION_SERVICE_BOUND);
+                }
                 String callId = mCallIdMapper.getCallId(call);
                 mPendingResponses.put(callId, response);
 
@@ -1861,6 +1922,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                         .setRttPipeToInCall(call.getCsToInCallRttPipeForCs())
                         .setParticipants(call.getParticipants())
                         .setIsAdhocConferenceCall(call.isAdhocConferenceCall())
+                        .setTelemetryId(call.getTelemetryId())
                         .build();
                 Runnable r = new Runnable("CSW.cC", mLock) {
                     @Override
@@ -1949,9 +2011,18 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void createConnection(final Call call, final CreateConnectionResponse response) {
         Log.i(this, "createConnection(%s) via %s.", call, getComponentName());
+        if (call != null && call.getCallSessionMetrics() != null) {
+            call.getCallSessionMetrics().setLastAppConnectionEvent(
+                    CallSessionMetrics.APP_CONNECTION_EVENT_BIND_CONNECTION_SERVICE);
+        }
         BindCallback callback = new BindCallback() {
             @Override
             public void onSuccess() {
+                if (call != null && call.getCallSessionMetrics() != null) {
+                    call.getCallSessionMetrics().setLastAppConnectionEvent(
+                            CallSessionMetrics
+                                    .APP_CONNECTION_EVENT_NOTIFY_CONNECTION_SERVICE_BOUND);
+                }
                 String callId = mCallIdMapper.getCallId(call);
                 if (callId == null) {
                     Log.i(ConnectionServiceWrapper.this, "Call not present"
@@ -2020,6 +2091,7 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                                 !mCallsManager.shouldShowSystemIncomingCallUi(call))
                         .setRttPipeFromInCall(call.getInCallToCsRttPipeForCs())
                         .setRttPipeToInCall(call.getCsToInCallRttPipeForCs())
+                        .setTelemetryId(call.getTelemetryId())
                         .build();
                 Runnable r = new Runnable("CSW.cC", mLock) {
                     @Override
@@ -2792,7 +2864,6 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
         }
     }
 
-    @VisibleForTesting
     public void onExtrasChanged(Call call, Bundle extras) {
         final String callId = mCallIdMapper.getCallId(call);
 // QTI_BEGIN: 2020-07-30: Telephony: Add null checks in ConnectionServiceWrapper.
@@ -2802,9 +2873,24 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
                 logOutgoing("onExtrasChanged %s %s", callId, extras);
                 mServiceInterface.onExtrasChanged(callId, extras,
                         Log.getExternalSession(TELECOM_ABBREVIATION));
-            } catch (RemoteException ignored) {
+            } catch (RemoteException e) {
+                Log.e(this, e, "Remote exception calling onExtrasChanged");
             }
         }
+    }
+
+    /**
+     * Propagates the telemetry ID and cumulative extras to the ConnectionService for dynamically
+     * added conferences and connections.
+     */
+    @VisibleForTesting
+    public void syncTelemetryIdWithExtras(Call call, Bundle extras) {
+        if (call == null || call.getTelemetryId() == -1) {
+            return;
+        }
+        Bundle bundleToSend = (extras == null) ? new Bundle() : new Bundle(extras);
+        bundleToSend.putInt(Connection.EXTRA_TELEMETRY_ID, call.getTelemetryId());
+        onExtrasChanged(call, bundleToSend);
     }
 
     @VisibleForTesting
@@ -3185,5 +3271,76 @@ public class ConnectionServiceWrapper extends ServiceBinder implements
     @VisibleForTesting
     public void addPendingResponse(String callId, CreateConnectionResponse response) {
         mPendingResponses.put(callId, response);
+    }
+
+    private boolean isCallerEligibleToManagePhoneAccount(PhoneAccountHandle phoneAccountHandle,
+            UserHandle userHandle, int callingUid, boolean hasCrossUserAccess) {
+        if (phoneAccountHandle == null) return false;
+
+        if (callingUid == Process.SYSTEM_UID) {
+            return true;
+        }
+
+        List<PhoneAccountHandle> accountHandles =
+                mPhoneAccountRegistrar.getCallCapablePhoneAccounts(null /*uriScheme*/,
+                        false /*includeDisabledAccounts*/, userHandle, 0 /*capabilities*/,
+                        0 /*excludedCapabilities*/, hasCrossUserAccess);
+        for (PhoneAccountHandle accountHandle : accountHandles) {
+            if (accountHandle.equals(phoneAccountHandle)) {
+                return true;
+            }
+        }
+
+        for (PhoneAccountHandle handle :
+                mPhoneAccountRegistrar.getSelfManagedPhoneAccounts(userHandle)) {
+            if (phoneAccountHandle.equals(handle)) {
+                return true;
+            }
+        }
+
+        // Allow the Sim call manager account as well, even if its disabled.
+        // Search all SIM PhoneAccounts to see if there is a SIM call manager
+        // associated with any of them and verify that the calling handle matches.
+        for (PhoneAccountHandle handle :
+                mPhoneAccountRegistrar.getSimPhoneAccounts(userHandle)) {
+            int subId = mPhoneAccountRegistrar.getSubscriptionIdForPhoneAccount(handle);
+            PhoneAccountHandle connectionMgrHandle =
+                    mPhoneAccountRegistrar.getSimCallManager(subId, userHandle);
+            if (phoneAccountHandle.equals(connectionMgrHandle)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    public PhoneAccountHandle verifyCallerEligibleToManageConference(Call alreadyAddedConnection,
+            int callingUid) {
+        PhoneAccountHandle handleToCheck =
+                alreadyAddedConnection.getTargetPhoneAccount();
+        if (handleToCheck != null && handleToCheck.getComponentName() != null) {
+            try {
+                mAppOpsManager.checkPackage(callingUid,
+                        handleToCheck.getComponentName().getPackageName());
+            } catch (SecurityException e) {
+                PhoneAccountHandle delegateHandle = alreadyAddedConnection
+                        .getDelegatePhoneAccountHandle();
+                if (delegateHandle != null
+                        && delegateHandle.getComponentName() != null) {
+                    Log.w(this, "isCallerEligibleToManageConference: caller not eligible with"
+                            + " conference tpac (%s). Trying against delegate",
+                            handleToCheck.getComponentName().getPackageName());
+                    mAppOpsManager.checkPackage(callingUid,
+                            delegateHandle.getComponentName().getPackageName());
+                    // Switch handleToCheck to the authorized delegate to be
+                    // correctly evaluated below
+                    handleToCheck = delegateHandle;
+                } else {
+                    // No workable delegate to fall back to, so we MUST re-throw
+                    // the original security exception
+                    throw e;
+                }
+            }
+        }
+        return handleToCheck;
     }
 }

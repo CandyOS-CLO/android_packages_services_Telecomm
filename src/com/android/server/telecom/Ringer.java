@@ -145,9 +145,6 @@ public class Ringer {
     @VisibleForTesting
     public static final int[] PULSE_AMPLITUDE;
 
-    private static final int RAMPING_RINGER_VIBRATION_DURATION = 5000;
-    private static final int RAMPING_RINGER_DURATION = 10000;
-
 // QTI_BEGIN: 2020-04-08: Telephony: Add vibrating for outgoing call accepted support
     private static final int OUTGOING_CALL_VIBRATING_DURATION = 100;
 
@@ -270,11 +267,14 @@ public class Ringer {
     private final InCallController mInCallController;
     private final VibrationEffectProxy mVibrationEffectProxy;
     private final boolean mIsHapticPlaybackSupportedByDevice;
-    private final FeatureFlags mFlags;
     private final boolean mRingtoneVibrationSupported;
     private final AnomalyReporterAdapter mAnomalyReporter;
     private RingerAttributes mRingerAttributes;
     private final CrsAudioController mCrsAudioController;
+    private final int mRampingRingerVibrationDuration;
+    private final int mRampingRingerDuration;
+    private final float mRampingRingerStartingVolume;
+    private final float mRampingRingerEndingVolume;
 
     /**
      * For unit testing purposes only; when set, {@link #startRinging(Call, boolean)} will complete
@@ -364,15 +364,30 @@ public class Ringer {
         mAudioManager = mContext.getSystemService(AudioManager.class);
         mAccessibilityManagerAdapter = accessibilityManagerAdapter;
         mAnomalyReporter = anomalyReporter;
+
         mUseSimplePattern = TelecomResourceId.getBoolean(mContext, "use_simple_vibration_pattern");
 
         mIsHapticPlaybackSupportedByDevice =
                 mSystemSettingsUtil.isHapticPlaybackSupported(mContext);
-        mFlags = featureFlags;
         Resources res = mContext.getResources();
         int resourceId = Resources.getSystem().getIdentifier(
                 "config_ringtoneVibrationSettingsSupported", "bool", "android");
         mRingtoneVibrationSupported = res.getBoolean(resourceId);
+        if (com.android.internal.telecom.flags.Flags.customizableRampingRinger()) {
+            mRampingRingerVibrationDuration = TelecomResourceId.getInteger(mContext,
+                    "ramping_ringtone_vibration_duration");
+            mRampingRingerDuration = TelecomResourceId.getInteger(mContext,
+                    "ramping_ringtone_ringer_duration");
+            mRampingRingerStartingVolume = TelecomResourceId.getFloat(mContext,
+                    "ramping_ringtone_starting_volume");
+            mRampingRingerEndingVolume = TelecomResourceId.getFloat(mContext,
+                    "ramping_ringtone_ending_volume");
+        } else {
+            mRampingRingerVibrationDuration = 5000;
+            mRampingRingerDuration = 10000;
+            mRampingRingerStartingVolume = 0.0f;
+            mRampingRingerEndingVolume = 1.0f;
+        }
         mCallConnectedIndicatorSettings = callConnectedIndicator;
         mAsyncTaskExecutor = asyncTaskExecutor;
         mCrsAudioController = crsAudioController;
@@ -523,16 +538,18 @@ public class Ringer {
                 // request the custom ringtone from the call and expect it to be current.
                 if (shouldApplyRampingRinger) {
                     Log.i(this, "create ramping ringer.");
-                    float silencePoint = (float) (RAMPING_RINGER_VIBRATION_DURATION)
-                            / (float) (RAMPING_RINGER_VIBRATION_DURATION + RAMPING_RINGER_DURATION);
+                    float silencePoint = (float) (mRampingRingerVibrationDuration)
+                            / (float) (mRampingRingerVibrationDuration + mRampingRingerDuration);
                     mVolumeShaperConfig =
                             new VolumeShaper.Configuration.Builder()
-                                    .setDuration(RAMPING_RINGER_VIBRATION_DURATION
-                                            + RAMPING_RINGER_DURATION)
+                                    .setDuration(mRampingRingerVibrationDuration
+                                            + mRampingRingerDuration)
                                     .setCurve(
-                                            new float[]{0.f, silencePoint + EPSILON
-                                                    /*keep monotonicity*/, 1.f},
-                                            new float[]{0.f, 0.f, 1.f})
+                                            new float[]{0.f, silencePoint,
+                                                    Math.min(silencePoint + EPSILON, 1.f), 1.f},
+                                            new float[]{0.f, 0.f,
+                                                    mRampingRingerStartingVolume,
+                                                    mRampingRingerEndingVolume})
                                     .setInterpolatorType(
                                             VolumeShaper.Configuration.INTERPOLATOR_TYPE_LINEAR)
                                     .build();

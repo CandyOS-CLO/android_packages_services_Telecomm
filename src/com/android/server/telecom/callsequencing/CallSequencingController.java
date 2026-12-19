@@ -101,6 +101,8 @@ public class CallSequencingController {
             "Cannot hold active call";
     private static final String KEY_SHOW_VOWIFI_DROP_DIALOG_ON_DSDS_BOOL =
             "show_vowifi_drop_dialog_on_dsds_bool";
+    private static final String MO_UNHOLDABLE_CALL_RESOURCE = "callFailed_unholdable_call";
+    private static final String UNHOLDABLE_DIALING_CALL_RESOURCE = "callFailed_dialing_call";
     private static final long ERROR_DIALOG_DELAY_MS = 200L;
 
     public CallSequencingController(CallsManager callsManager, Context context,
@@ -363,6 +365,23 @@ public class CallSequencingController {
                         ? holdFuture
                         : CompletableFuture.completedFuture(true);
             } else if (mCallsManager.supportsHold(activeCall)) {
+                // If the active call was in DIALING state, show an error dialog to indicate this
+                // to the user instead of silently handling the failure. Even if we have a held
+                // call, it doesn't make sense to disconnect it knowing that the hold on the active
+                // call will still fail.
+                if (com.android.internal.telecom.flags.Flags.dialingCallErrorDialog()
+                        && activeCall.getState() == CallState.DIALING) {
+                    if (isVoipCall(activeCall)) {
+                        CompletableFuture<Boolean> disconnectFuture = activeCall.disconnect(
+                                "Disconnect dialing call in favor of " + call.getId());
+                        return isSequencingRequiredActiveAndCall ? disconnectFuture
+                                : CompletableFuture.completedFuture(true);
+                    } else {
+                        showErrorDialogForCannotHoldCall(activeCall,
+                                UNHOLDABLE_DIALING_CALL_RESOURCE, false /* setCallFailure */);
+                        return CompletableFuture.completedFuture(false);
+                    }
+                }
                 // Handle the case where active call supports hold but can't currently be held.
                 // In this case, we'll look for the currently held call to disconnect prior to
                 // holding the active call.
@@ -977,7 +996,8 @@ public class CallSequencingController {
         // confirmation dialog for the user to disconnect the ongoing SM call after this future
         // completes.
         if (!liveCall.isSelfManaged()) {
-            showErrorDialogForCannotHoldCall(call, true);
+            showErrorDialogForCannotHoldCall(call, MO_UNHOLDABLE_CALL_RESOURCE,
+                    true /* setCallFailure */);
         }
         return CompletableFuture.completedFuture(false);
     }
@@ -1290,13 +1310,12 @@ public class CallSequencingController {
         }
         // Check if the active call doesn't support hold. If it doesn't we should indicate to the
         // user via the EXTRA_ANSWERING_DROPS_FG_CALL extra that the call would be dropped by
-        // answering the incoming call. Also set the extra when answering an incoming VoWiFi call
-        // with an ongoing VoLTE call on another sim. Whether the warning is display to the
-        // user will depend on the carrier config (show_vowifi_drop_dialog_on_dsds_bool).
-        boolean dropFgVolteForWifi = !mCallsManager.isDsdaCallingPossible()
-                && showWifiDropDialogOnDsds(activeCall.getTargetPhoneAccount())
-                && activeCall.wasVolte() && incomingCall.wasWifi();
-        if (dropFgVolteForWifi || !mCallsManager.supportsHold(activeCall)) {
+        // answering the incoming call. Also set the extra when DSDS mode is enabled. We can assume
+        // that one call (either the active or the incoming call) will be over WiFi.
+        boolean dropFgInDsds = !mCallsManager.isDsdaCallingPossible()
+                && isManagedCall(activeCall) && isManagedCall(incomingCall)
+                && showWifiDropDialogOnDsds(activeCall.getTargetPhoneAccount());
+        if (dropFgInDsds || !mCallsManager.supportsHold(activeCall)) {
             CharSequence droppedApp = activeCall.getTargetPhoneAccountLabel();
             Bundle dropCallExtras = new Bundle();
             dropCallExtras.putBoolean(Connection.EXTRA_ANSWERING_DROPS_FG_CALL, true);
@@ -1334,15 +1353,16 @@ public class CallSequencingController {
         String reason = " can't place outgoing call with an unanswered incoming call.";
         if (com.android.internal.telecom.flags.Flags.addEscapeHatchForStuckVoip()) {
             Call ringingCall = mCallsManager.getRingingOrSimulatedRingingCall();
-            CharSequence name =
-                    ringingCall != null ? ringingCall.getTargetPhoneAccountLabel() : null;
-            UserUtil.startCallConfirmation(mContext, mTelecomPackageName,
-                    name, TAG, reason, call.getId());
-        } else {
-            int resourceId = TelecomResourceId.getIdentifier(mContext,
-                    "callFailed_already_ringing", "string");
-            showErrorDialogForFailedCall(call, null, resourceId, reason);
+            if (ringingCall != null && !ringingCall.isManaged()) {
+                CharSequence name = ringingCall.getTargetPhoneAccountLabel();
+                UserUtil.startCallConfirmation(mContext, mTelecomPackageName,
+                        name, TAG, reason, call.getId());
+                return;
+            }
         }
+        int resourceId = TelecomResourceId.getIdentifier(mContext,
+                "callFailed_already_ringing", "string");
+        showErrorDialogForFailedCall(call, null, resourceId, reason);
     }
 
     private void showErrorDialogForCannotSwapCall(Call call) {
@@ -1353,14 +1373,14 @@ public class CallSequencingController {
         showErrorDialogForFailedCall(call, null, resourceId, reason);
     }
 
-    private void showErrorDialogForCannotHoldCall(Call call, boolean setCallFailure) {
+    private void showErrorDialogForCannotHoldCall(Call call, String resourceIdentifier,
+            boolean setCallFailure) {
         CallFailureCause cause = null;
         if (setCallFailure) {
             cause = CallFailureCause.CANNOT_HOLD_CALL;
         }
-        int resourceId = TelecomResourceId.getIdentifier(mContext,
-                "callFailed_unholdable_call", "string");
-        String reason = " unable to hold live call. Disconnect the unholdable call.";
+        int resourceId = TelecomResourceId.getIdentifier(mContext, resourceIdentifier, "string");
+        String reason = " unable to hold live call.";
         showErrorDialogForFailedCall(call, cause, resourceId, reason);
     }
 
